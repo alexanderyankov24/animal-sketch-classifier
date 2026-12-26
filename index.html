@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7fa">
+  <title>Animal Sketch Classifier</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #14283f;
+      --muted: #526578;
+      --accent: #156b58;
+      --border: #d5dde5;
+      --paper: #ffffff;
+      --page: #f5f7fa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--page);
+      color: var(--ink);
+      font: 16px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { width: min(900px, calc(100% - 32px)); margin: 42px auto 64px; }
+    .eyebrow { margin: 0 0 8px; color: var(--accent); font-size: .8rem; font-weight: 750; letter-spacing: .11em; text-transform: uppercase; }
+    h1 { margin: 0; font-size: clamp(2rem, 5vw, 3rem); line-height: 1.1; letter-spacing: -.035em; }
+    .intro { max-width: 690px; margin: 14px 0 26px; color: var(--muted); }
+    .card { overflow: hidden; border: 1px solid var(--border); border-radius: 18px; background: var(--paper); box-shadow: 0 12px 36px #10243a0d; }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
+    .card-head strong { font-size: .98rem; }
+    #model-status { color: var(--muted); font-size: .86rem; text-align: right; }
+    .drawing-wrap { padding: 18px; background: #eef2f5; }
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 9;
+      border: 1px solid #c8d0d8;
+      border-radius: 10px;
+      background: white;
+      cursor: crosshair;
+      touch-action: none;
+    }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 16px 18px 14px; }
+    button {
+      min-height: 42px;
+      padding: 0 20px;
+      border: 0;
+      border-radius: 9px;
+      background: var(--accent);
+      color: white;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.secondary { border: 1px solid var(--border); background: white; color: var(--ink); }
+    button:disabled { cursor: wait; opacity: .55; }
+    button:focus-visible, canvas:focus-visible { outline: 3px solid #e2a93b; outline-offset: 3px; }
+    #result { flex: 1 1 230px; margin: 0 0 0 8px; color: var(--ink); font-weight: 650; }
+    .details { padding: 0 20px 18px; color: var(--muted); font-size: .9rem; }
+    .details p { margin: 8px 0 0; }
+    .model-note { padding: 18px 2px 0; color: var(--muted); font-size: .9rem; }
+    .model-note a { color: var(--accent); font-weight: 650; }
+    @media (max-width: 560px) {
+      main { margin-top: 26px; }
+      .card-head { align-items: flex-start; flex-direction: column; }
+      #model-status { text-align: left; }
+      .drawing-wrap { padding: 10px; }
+      .toolbar { padding: 12px 10px; }
+      #result { flex-basis: 100%; margin: 4px 0 0; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="eyebrow">Interactive demo · Processing project</p>
+    <h1>Animal Sketch Classifier</h1>
+    <p class="intro">Draw in the canvas, then ask the saved neural network to classify your sketch as a cat, dog, giraffe, or neither.</p>
+
+    <section class="card" aria-label="Animal classifier">
+      <div class="card-head">
+        <strong>Draw a simple sketch</strong>
+        <span id="model-status" role="status" aria-live="polite">Loading trained model…</span>
+      </div>
+      <div class="drawing-wrap">
+        <canvas id="drawing" width="640" height="360" tabindex="0" aria-label="Drawing canvas. Use your mouse, finger, or stylus to draw in black."></canvas>
+      </div>
+      <div class="toolbar">
+        <button id="guess" type="button" disabled>Guess</button>
+        <button id="clear" class="secondary" type="button">Clear</button>
+        <p id="result" role="status" aria-live="polite">Draw something, then click Guess.</p>
+      </div>
+      <div class="details">
+        <p id="model-summary">This demo uses the trained model exported from the Processing sketch.</p>
+        <p>The displayed score is the winning sigmoid output, not a calibrated probability. This page runs inference only; it does not collect or train on your drawing.</p>
+      </div>
+    </section>
+
+    <p class="model-note">Model and labeled examples: <a href="model.json">model.json</a> · <a href="training_examples.json">training_examples.json</a>. Project source and implementation notes are in the repository README.</p>
+  </main>
+
+  <script>
+    "use strict";
+
+    const canvas = document.querySelector("#drawing");
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    const guessButton = document.querySelector("#guess");
+    const clearButton = document.querySelector("#clear");
+    const result = document.querySelector("#result");
+    const modelStatus = document.querySelector("#model-status");
+    const modelSummary = document.querySelector("#model-summary");
+    let model = null;
+    let drawing = false;
+
+    function clearCanvas() {
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      result.textContent = "Draw something, then click Guess.";
+    }
+
+    function pointFromEvent(event) {
+      const bounds = canvas.getBoundingClientRect();
+      return {
+        x: (event.clientX - bounds.left) * canvas.width / bounds.width,
+        y: (event.clientY - bounds.top) * canvas.height / bounds.height
+      };
+    }
+
+    canvas.addEventListener("pointerdown", event => {
+      drawing = true;
+      canvas.setPointerCapture(event.pointerId);
+      const point = pointFromEvent(event);
+      context.beginPath();
+      context.moveTo(point.x, point.y);
+      context.lineTo(point.x + 0.01, point.y + 0.01);
+      context.stroke();
+      event.preventDefault();
+    });
+
+    canvas.addEventListener("pointermove", event => {
+      if (!drawing) return;
+      const point = pointFromEvent(event);
+      context.lineTo(point.x, point.y);
+      context.stroke();
+      event.preventDefault();
+    });
+
+    function stopDrawing() {
+      drawing = false;
+      context.beginPath();
+    }
+    canvas.addEventListener("pointerup", stopDrawing);
+    canvas.addEventListener("pointercancel", stopDrawing);
+    canvas.addEventListener("lostpointercapture", stopDrawing);
+
+    function sigmoid(value) {
+      return 1 / (1 + Math.exp(-value));
+    }
+
+    function preprocessDrawing() {
+      const reduced = document.createElement("canvas");
+      reduced.width = model.architecture.inputWidth;
+      reduced.height = model.architecture.inputHeight;
+      const reducedContext = reduced.getContext("2d", { willReadFrequently: true });
+      reducedContext.drawImage(canvas, 0, 0, reduced.width, reduced.height);
+      const pixels = reducedContext.getImageData(0, 0, reduced.width, reduced.height).data;
+      const values = new Float32Array(reduced.width * reduced.height);
+      for (let pixel = 0; pixel < values.length; pixel++) {
+        const index = pixel * 4;
+        const brightness = Math.max(pixels[index], pixels[index + 1], pixels[index + 2]);
+        values[pixel] = (255 - brightness) / 255;
+      }
+      return values;
+    }
+
+    function predict(inputs) {
+      const hidden = new Float32Array(model.architecture.hiddenNodes);
+      for (let h = 0; h < hidden.length; h++) {
+        let sum = model.biasHidden[h];
+        const row = model.weightsInputHidden[h];
+        for (let i = 0; i < inputs.length; i++) sum += row[i] * inputs[i];
+        hidden[h] = sigmoid(sum);
+      }
+
+      const outputs = new Float32Array(model.architecture.outputNodes);
+      for (let output = 0; output < outputs.length; output++) {
+        let sum = model.biasOutput[output];
+        const row = model.weightsHiddenOutput[output];
+        for (let h = 0; h < hidden.length; h++) sum += row[h] * hidden[h];
+        outputs[output] = sigmoid(sum);
+      }
+      return outputs;
+    }
+
+    guessButton.addEventListener("click", () => {
+      if (!model) return;
+      const scores = predict(preprocessDrawing());
+      let bestIndex = 0;
+      for (let i = 1; i < scores.length; i++) {
+        if (scores[i] > scores[bestIndex]) bestIndex = i;
+      }
+      const score = (scores[bestIndex] * 100).toFixed(1);
+      result.textContent = `Prediction: ${model.architecture.classes[bestIndex]} (${score}% raw score)`;
+    });
+
+    clearButton.addEventListener("click", clearCanvas);
+    context.lineWidth = 12;
+    context.lineCap = "round";
+    context.lineJoin = "round";
+    context.strokeStyle = "#000000";
+    clearCanvas();
+
+    fetch("./model.json")
+      .then(response => {
+        if (!response.ok) throw new Error(`Model request failed (${response.status})`);
+        return response.json();
+      })
+      .then(loaded => {
+        model = loaded;
+        guessButton.disabled = false;
+        modelStatus.textContent = "Trained model loaded";
+        modelSummary.textContent = `Architecture: ${loaded.architecture.inputNodes} inputs → ${loaded.architecture.hiddenNodes} hidden units → ${loaded.architecture.outputNodes} outputs. Trained on ${loaded.trainingExampleCount} labeled drawings with ${loaded.trainingIterations.toLocaleString()} weight updates.`;
+      })
+      .catch(error => {
+        modelStatus.textContent = "Model could not be loaded";
+        modelSummary.textContent = error.message;
+      });
+  </script>
+</body>
+</html>

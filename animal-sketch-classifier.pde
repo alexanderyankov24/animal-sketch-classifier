@@ -1,12 +1,21 @@
+import java.io.*;
+import java.nio.file.*;
+
 final int CANVAS_W = 640;
 final int CANVAS_H = 360;
 final int DOWN_SIZE = 28; // Shrink to 28x28 for the Neural Network
+final int HIDDEN_NODES = 64;
+final int OUTPUT_NODES = 4;
+final String STATE_MAGIC = "ANIMAL_SKETCH_CLASSIFIER";
+final int STATE_VERSION = 1;
 
 PGraphics canvas;
 NeuralNetwork nn;
 ArrayList<Sample> trainingData = new ArrayList<Sample>();
 String lastPrediction = "Draw & save data, then Train!";
+String persistenceStatus = "New model";
 int trainingIterations = 0;
+File persistenceFile;
 
 void setup() {
   size(640, 430);
@@ -16,7 +25,9 @@ void setup() {
   canvas.endDraw();
   
   // 784 Inputs (28x28 pixels), 64 Hidden Nodes, 4 Outputs (Cat, Dog, Giraffe, Neither)
-  nn = new NeuralNetwork(DOWN_SIZE * DOWN_SIZE, 64, 4);
+  nn = new NeuralNetwork(DOWN_SIZE * DOWN_SIZE, HIDDEN_NODES, OUTPUT_NODES);
+  persistenceFile = new File(sketchPath("data"), "animal_sketch_classifier.bin");
+  loadPersistentState();
 }
 
 void draw() {
@@ -31,7 +42,7 @@ void draw() {
   
   textAlign(LEFT, TOP);
   textSize(12);
-  text("Data Saved: " + trainingData.size() + " | Training Epochs: " + trainingIterations, 10, CANVAS_H + 50);
+  text("Data Saved: " + trainingData.size() + " | Training Epochs: " + trainingIterations + " | " + persistenceStatus, 10, CANVAS_H + 50);
 }
 
 void mouseDragged() {
@@ -81,6 +92,7 @@ void saveSample(int labelIndex) {
   trainingData.add(new Sample(inputs, targets));
   String[] names = {"Cat", "Dog", "Giraffe", "Neither"};
   lastPrediction = "Saved as: " + names[labelIndex];
+  savePersistentState();
   clearCanvas();
 }
 
@@ -98,7 +110,123 @@ void trainNetwork() {
     nn.train(s.inputs, s.targets);
   }
   trainingIterations += 5000;
+  savePersistentState();
   lastPrediction = "Trained! Ready to guess.";
+}
+
+void loadPersistentState() {
+  if (!persistenceFile.exists()) {
+    persistenceStatus = "New model; data will auto-save";
+    return;
+  }
+
+  try {
+    DataInputStream input = new DataInputStream(new BufferedInputStream(new FileInputStream(persistenceFile)));
+    try {
+      String magic = input.readUTF();
+      int version = input.readInt();
+      int savedInputNodes = input.readInt();
+      int savedHiddenNodes = input.readInt();
+      int savedOutputNodes = input.readInt();
+      float savedLearningRate = input.readFloat();
+      int savedIterations = input.readInt();
+      int sampleCount = input.readInt();
+
+      if (!STATE_MAGIC.equals(magic) || version != STATE_VERSION) {
+        throw new IOException("Unknown saved model format.");
+      }
+      if (savedInputNodes != DOWN_SIZE * DOWN_SIZE || savedHiddenNodes != HIDDEN_NODES || savedOutputNodes != OUTPUT_NODES) {
+        throw new IOException("Saved model dimensions do not match this sketch.");
+      }
+      if (sampleCount < 0 || sampleCount > 10000 || savedIterations < 0) {
+        throw new IOException("Saved model contains invalid counts.");
+      }
+
+      ArrayList<Sample> loadedSamples = new ArrayList<Sample>();
+      for (int sampleIndex = 0; sampleIndex < sampleCount; sampleIndex++) {
+        float[] inputs = new float[savedInputNodes];
+        float[] targets = new float[savedOutputNodes];
+        for (int i = 0; i < inputs.length; i++) inputs[i] = input.readFloat();
+        for (int i = 0; i < targets.length; i++) targets[i] = input.readFloat();
+        loadedSamples.add(new Sample(inputs, targets));
+      }
+
+      NeuralNetwork loadedNetwork = new NeuralNetwork(savedInputNodes, savedHiddenNodes, savedOutputNodes);
+      loadedNetwork.learningRate = savedLearningRate;
+      for (int i = 0; i < savedHiddenNodes; i++) {
+        loadedNetwork.bias_h[i] = input.readFloat();
+        for (int j = 0; j < savedInputNodes; j++) loadedNetwork.weights_ih[i][j] = input.readFloat();
+      }
+      for (int i = 0; i < savedOutputNodes; i++) {
+        loadedNetwork.bias_o[i] = input.readFloat();
+        for (int j = 0; j < savedHiddenNodes; j++) loadedNetwork.weights_ho[i][j] = input.readFloat();
+      }
+
+      trainingData.clear();
+      trainingData.addAll(loadedSamples);
+      nn = loadedNetwork;
+      trainingIterations = savedIterations;
+      persistenceStatus = "Loaded saved data and weights";
+      lastPrediction = "Loaded " + trainingData.size() + " saved examples";
+      println("Loaded " + trainingData.size() + " saved examples and " + trainingIterations + " training updates.");
+    } finally {
+      input.close();
+    }
+  } catch (IOException error) {
+    persistenceStatus = "Load failed; check console";
+    println("Could not load saved training data and weights from " + persistenceFile.getAbsolutePath());
+    error.printStackTrace();
+  }
+}
+
+void savePersistentState() {
+  File dataDirectory = persistenceFile.getParentFile();
+  if (!dataDirectory.exists() && !dataDirectory.mkdirs()) {
+    persistenceStatus = "Save failed: could not create data folder";
+    println(persistenceStatus);
+    return;
+  }
+
+  File temporaryFile = new File(persistenceFile.getAbsolutePath() + ".tmp");
+  try {
+    DataOutputStream output = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(temporaryFile)));
+    try {
+      output.writeUTF(STATE_MAGIC);
+      output.writeInt(STATE_VERSION);
+      output.writeInt(nn.inputNodes);
+      output.writeInt(nn.hiddenNodes);
+      output.writeInt(nn.outputNodes);
+      output.writeFloat(nn.learningRate);
+      output.writeInt(trainingIterations);
+      output.writeInt(trainingData.size());
+
+      for (Sample sample : trainingData) {
+        for (float value : sample.inputs) output.writeFloat(value);
+        for (float value : sample.targets) output.writeFloat(value);
+      }
+      for (int i = 0; i < nn.hiddenNodes; i++) {
+        output.writeFloat(nn.bias_h[i]);
+        for (int j = 0; j < nn.inputNodes; j++) output.writeFloat(nn.weights_ih[i][j]);
+      }
+      for (int i = 0; i < nn.outputNodes; i++) {
+        output.writeFloat(nn.bias_o[i]);
+        for (int j = 0; j < nn.hiddenNodes; j++) output.writeFloat(nn.weights_ho[i][j]);
+      }
+    } finally {
+      output.close();
+    }
+
+    try {
+      Files.move(temporaryFile.toPath(), persistenceFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    } catch (AtomicMoveNotSupportedException unsupported) {
+      Files.move(temporaryFile.toPath(), persistenceFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+    }
+    persistenceStatus = "Auto-saved";
+  } catch (IOException error) {
+    persistenceStatus = "Save failed; check console";
+    println("Could not save training data and weights to " + persistenceFile.getAbsolutePath());
+    error.printStackTrace();
+  }
 }
 
 void guess() {
